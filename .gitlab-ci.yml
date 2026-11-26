@@ -1,0 +1,136 @@
+# .gitlab-ci.yml — Kafka Connect DR switch (GitLab CI equivalent of the two Jenkinsfiles)
+#
+# How it works
+#   - Pipelines start ONLY from "Run pipeline" (web) or the API. Pushes never
+#     trigger it, so neither audit commits nor normal commits can start a switch.
+#   - plan:* jobs (read-only: validate + diff) run automatically for both
+#     directions. This replaces DRY_RUN.
+#   - switchover / switchback are MANUAL jobs, direction hardcoded, default
+#     branch only, each enabled only after its own plan job passes. Each one:
+#     validate -> backup -> apply -> verify, then ALWAYS commits + pushes the
+#     audit trail (even if apply/verify failed), then fails the job if they did.
+#   - resource_group: one lock shared by both directions — a switchover and a
+#     switchback can never run at the same time.
+#
+# Who can click switchover/switchback
+#   - Community Edition: anyone allowed to MERGE to the protected default branch.
+#     Set Settings > Repository > Protected branches > main > Allowed to merge = Maintainers.
+#   - Premium: additionally protect environments kafka-connect/dr and
+#     kafka-connect/primary (Settings > CI/CD > Protected environments) with
+#     named deployers/approvers. No change to this file needed.
+#
+# Project CI/CD variables (Settings > CI/CD > Variables)
+#   CONNECT_URL        e.g. https://connect.example:8083 (falls back to connect_config.yaml)
+#   CONNECT_INSECURE   "true" for self-signed certs
+#   CONNECT_USER       Connect basic auth user          (protected, masked)
+#   CONNECT_PASSWORD   Connect basic auth password      (protected, masked)
+#   GITLAB_PUSH_TOKEN  project access token, role Maintainer (or Developer if
+#                      main allows it), scope write_repository (protected, masked)
+#   Protected variables are only exposed on protected branches — that is intended.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
+    - when: never
+
+variables:
+  CONNECTOR_LIST:
+    value: "ALL"
+    description: "Comma-separated connector names, or ALL"
+  DR_GROUPS:
+    value: ""
+    description: "Comma-separated group names (groups: field in primary-to-dr.yaml). Union with CONNECTOR_LIST. Leave CONNECTOR_LIST=ALL to select by group only."
+  # Image needs python3 and git. On an air-gapped cluster, point this at the
+  # internal registry mirror.
+  DR_IMAGE: "python:3.12"
+  PYTHONUNBUFFERED: "1"
+
+default:
+  image: $DR_IMAGE
+  tags: [ocp_dev]
+
+stages: [plan, switch]
+
+.dr:
+  before_script:
+    - python3 --version
+    - git --version
+    # dr <action>: runs apply_config.py with the direction, selection and
+    # connection overrides. Unset variables are simply not passed.
+    - |
+      dr() {
+        python3 -B scripts/apply_config.py \
+          --direction "$DIRECTION" \
+          --connectors "$CONNECTOR_LIST" \
+          --groups "$DR_GROUPS" \
+          ${CONNECT_URL:+--connect-url "$CONNECT_URL"} \
+          ${CONNECT_USER:+--user "$CONNECT_USER"} \
+          ${CONNECT_PASSWORD:+--password "$CONNECT_PASSWORD"} \
+          $( [ "$CONNECT_INSECURE" = "true" ] && echo --insecure ) \
+          "$@"
+      }
+
+.plan:
+  extends: .dr
+  stage: plan
+  script:
+    - dr --validate-only
+    - dr --diff-only
+
+.switch:
+  extends: .dr
+  stage: switch
+  resource_group: kafka-connect-dr
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true   # pipeline is green after plan; clicking a switch is optional
+  script:
+    - dr --validate-only
+    - dr --backup-only
+    - dr --diff-only
+    - |
+      rc=0
+      dr --apply  || rc=1
+      dr --verify || rc=1
+
+      # Audit always runs once apply has started: a change that reached Connect must be recorded.
+      git config user.email "gitlab-dr-bot@localhost"
+      git config user.name "gitlab-dr-bot"
+      dr --commit-audit
+      # Token goes through a one-shot credential helper, never into the URL.
+      # HEAD:refs/heads/... because CI checks out a detached HEAD.
+      git -c credential.helper= \
+          -c credential.helper='!f() { echo "username=dr-bot"; echo "password=$GITLAB_PUSH_TOKEN"; }; f' \
+          push "$CI_SERVER_URL/$CI_PROJECT_PATH.git" "HEAD:refs/heads/$CI_DEFAULT_BRANCH"
+
+      if [ "$rc" -ne 0 ]; then
+        echo "Apply or verify FAILED for $DIRECTION. Audit trail was still committed."
+        echo "Pre-change configs: backups/ in this job's artifacts. Restore by PUTting <name>.json to /connectors/<name>/config, or run the opposite job."
+      fi
+      exit $rc
+  artifacts:
+    when: always
+    paths: [backups/]
+    expire_in: 90 days
+
+plan:switchover:
+  extends: .plan
+  variables: { DIRECTION: primary-to-dr }
+
+plan:switchback:
+  extends: .plan
+  variables: { DIRECTION: dr-to-primary }
+
+switchover:
+  extends: .switch
+  needs: [plan:switchover]
+  variables: { DIRECTION: primary-to-dr }
+  environment: { name: kafka-connect/dr }
+
+switchback:
+  extends: .switch
+  needs: [plan:switchback]
+  variables: { DIRECTION: dr-to-primary }
+  environment: { name: kafka-connect/primary }
