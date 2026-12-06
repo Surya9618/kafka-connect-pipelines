@@ -374,7 +374,7 @@ def cmd_commit_audit(direction, push=False):
 
     for cmd in commands:
         print(f"$ {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)  # py3.6-compatible (RHEL 8)
         print(result.stdout.strip())
         if result.returncode != 0:
             # "nothing to commit" is not a hard failure
