@@ -26,3 +26,6 @@ Thumbs.db
 # --- Jenkins / shell leftovers if scripts are ever run locally ---
 *.log
 nohup.out
+
+# --- Transfer bundle (built by make-transfer.sh, never committed) ---
+*.bundle

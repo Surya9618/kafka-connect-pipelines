@@ -1,0 +1,3 @@
+# Only the bundle goes into the image.
+*
+!kafka-connect-pipelines.bundle
